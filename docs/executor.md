@@ -331,3 +331,86 @@ exit "$status"
 ```
 
 The Git server must allow fetching the supplied pushed commit. Full logs and artifacts stay on the build host. The wrapper prints their locations and up to 1500 bytes of error output. The executor runner terminates a job when captured stdout/stderr (including stream labels) reaches **8 MiB**. Redirection in the wrapper keeps verbose build output out of that capture. Timeout and cancellation signal the ordinary process group; detached daemons and privileged children may survive. Keep the build in the foreground and inspect host-side effects after interruption.
+
+### Host-managed task branches
+
+A connector operator may set `TASK_BRANCH_HELPER` to a trusted absolute executable outside all agent workspaces.
+An owner turn of an independent writable bot with an executor grant can then
+use `executor_jobs` actions `publish_task_branch` and `finish_task_branch`,
+with a short destination `branch`, full commit `head` and original `base`.
+The connector runs the helper in the bot workspace with five positional
+arguments: action, a digest of the bot and native conversation, branch, head,
+and base. The helper owns fork policy, validation, durable branch binding,
+leases and closure. Enable this feature only when the host isolates the helper's
+publication authority from every model shell. A separate service account or a
+credential restricted to an authenticated connector service can enforce this.
+The scope digest identifies the conversation. The helper must authenticate its
+caller independently before using publication credentials. Treat workspace-controlled Git
+configuration and hooks as untrusted when operating with those credentials.
+The owner can discover these actions on the executor tool. Calls require a fresh owner turn.
+A replay, a merged restart notice or steering from another source withdraws this permission.
+Same-owner steering preserves it. Existing session history and backend continuity instructions
+remain available. The helper must stay in the foreground until its operation finishes.
+On success, the connector returns stdout. The combined stdout and stderr limit is 16 KiB.
+On cancellation or excess output, the connector sends SIGKILL to the running helper’s
+process group on POSIX. After the helper exits, the connector closes remaining output
+pipes after a short drain interval. The helper
+must use crash-consistent records and manage its descendants and deadline. An abrupt
+connector exit can leave a submission in progress. Inspect its durable helper
+record and the remote ref before retrying an interrupted operation.
+Ordinary publication continues to use the connector's approval workflow.
+## Owner-started task continuation
+
+A bot can run an ordered, bounded sequence of supervised executor commands.
+Set `TASK_CONTINUATION_FILE` to an operator-owned JSON file outside every agent
+workspace and restart the connector. Use one profile per approved sequence.
+This example uses one coding bot with an existing encrypted executor route
+named `build`. The two executable paths refer to programs on that executor.
+
+```json
+{
+  "@builder:example.com": {
+    "feature-check": [
+      {"after":"owner","action":"supervised_run","executor":"build","argv":["/opt/demo/build","{branch}","{revision}"],"timeoutSeconds":900},
+      {"after":"succeeded","action":"supervised_run","executor":"build","argv":["/opt/demo/review","{revision}"],"timeoutSeconds":300}
+    ]
+  }
+}
+```
+
+In the bot's encrypted private conversation, establish a native session and
+use `!task profiles` to inspect the available commands. For example, send
+`!task start feature-check feature/parser 0123456789abcdef0123456789abcdef01234567`.
+The start authorizes these two commands for this branch and revision. Arguments
+are separate strings. Programs must check out and validate the supplied exact
+revision. Keep the executable, disclosure destination and review options fixed
+in the operator policy. Each listed stage runs at most once. Configure a
+separate stage for each authorized review attempt, up to 16 total stages.
+
+A matching terminal observation in the executor journal admits the next
+command. The connector checks the original bot, owner, room, thread, native
+session, task, executor route and revision. The executor retains its normal
+host policy. Process output and Matrix message text are never interpreted as
+authorization. A command in flight can finish after cancellation. Use
+`!task pause`, `!task close`, `!cancel` or a session reset to revoke further
+dispatch. Starting a new workflow requires a fresh owner command.
+
+For a model-free example with an existing executor checkout in `projects/demo`,
+use `["/usr/bin/git","-C","projects/demo","diff-tree","--check","{revision}"]`
+for the first command and `["/usr/bin/git","-C","projects/demo","show","--stat","--oneline","{revision}"]`
+for the review. The second job inspects exactly the object that passed the first.
+
+A profile can include `{"after":"failed","action":"publish_task_branch"}`
+after a supervised build. In the verified result turn, the agent can fix the
+build, commit and call the existing branch tool with the new head, original
+base and the branch selected at task start. The next supervised stage uses
+`"after":"branch_updated"` to validate the confirmed head. A final successful
+review may authorize `{"after":"succeeded","action":"finish_task_branch"}`.
+
+The configured helper must implement `resume_task_branch` and
+`resume_finish_task_branch`. Each takes the original scope, branch, candidate
+head, original base and the receipt's expected remote tip. Under the same lock
+as ordinary publication, require an existing open binding, check ancestry and
+the leased remote tip, then return JSON with `branch`, `sha` and `closed`.
+Preserve the result of an identical retry. A helper that has only the ordinary
+owner operations must reject the new operation names.

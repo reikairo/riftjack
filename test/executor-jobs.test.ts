@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { realpathSync, renameSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, realpathSync, renameSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -516,14 +516,126 @@ test('offline executor config tolerates a missing bot workspace and rejects poli
   const f = setup(t);
   const data = join(f.dir, 'data'); mkdirSync(data);
   const account = { userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture' };
-  const check = (workspace: string) => {
+  const helper = join(f.dir, 'branch-helper');
+  writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const check = (workspace: string, helperPath = helper) => {
     writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ ...account, workspace }]));
     return spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--check-config'], { encoding: 'utf8', timeout: 10000,
       env: { PATH: process.env.PATH, MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: human,
-        DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, RIFTJACK_WORKSPACE: f.workspace } });
+        DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, ...(helperPath && { TASK_BRANCH_HELPER: helperPath }), RIFTJACK_WORKSPACE: f.workspace } });
   };
   const missing = check(join(f.dir, 'missing'));
   assert.equal(missing.status, 0, missing.stderr);
-  const exposed = check(f.dir);
+  const other = join(f.dir, 'other');
+  mkdirSync(other);
+  const outside = join(f.dir, 'outside-link'), workspaceLink = join(other, 'helper-link');
+  symlinkSync(helper, outside);
+  const linked = check(other, outside);
+  assert.equal(linked.status, 0, linked.stderr);
+  symlinkSync(helper, workspaceLink);
+  const throughWorkspace = join(f.dir, 'workspace-link');
+  symlinkSync(workspaceLink, throughWorkspace);
+  assert.notEqual(check(other, throughWorkspace).status, 0);
+  const localHelper = join(other, 'helper');
+  writeFileSync(localHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const denied = check(other, localHelper);
+  assert.notEqual(denied.status, 0); assert.match(denied.stderr, /TASK_BRANCH_HELPER/);
+  linkSync(helper, join(other, 'alias'));
+  const hardLinked = check(other);
+  assert.notEqual(hardLinked.status, 0); assert.match(hardLinked.stderr, /single-link/);
+  rmSync(join(other, 'alias'));
+  const exposed = check(f.dir, '');
   assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
+});
+
+test('a pending restart prevents a task branch operation in an active turn', async t => {
+  const f = setup(t), state = new State(join(f.dir, 'sessions.json'));
+  let stopping = false, calls = 0, denied = false;
+  const bridge = new Bridge({
+    botId: bot, kind: 'codex', owner: human, since: 0, timeoutMs: 10000, state, executorJobs: f.open(),
+    isPrivateRoom: async () => true, isAuthorized: () => true, isStopping: () => stopping,
+    taskBranch: async () => { calls++; return 'published'; }, report: error => { throw error; }, reply: async () => {},
+    run: async (_kind, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { codex: origin.session });
+      stopping = true;
+      await assert.rejects(hooks!.executorJobs!({ action: 'publish_task_branch' }, signal), /stopping/);
+      denied = true; return 'done';
+    },
+  });
+  t.after(() => bridge.stop());
+  await bridge.handle(origin.room, { type: 'm.room.message', sender: human, event_id: '$question', origin_server_ts: Date.now(),
+    content: { msgtype: 'm.text', body: 'Publish the task' } });
+  assert.equal(calls, 0); assert.ok(denied);
+});
+
+test('owner-started build admits one exact supervised review across forged results, restart and duplicate delivery', async t => {
+  const {TaskWorkflows} = await import('../src/task-workflows.js');
+  const f = setup(t), revision = 'a'.repeat(40);
+  const stages = ['owner','succeeded'].map((after,i) => ({after, action:'supervised_run', executor:'build',
+    argv:[i ? '/opt/demo/review' : '/opt/demo/build', '{revision}'], timeoutSeconds:60}));
+  const policy = loadExecutorClients(f.file, f.workspace).get(bot);
+  let live = true;
+  const open = () => new TaskWorkflows(join(f.dir,'tasks.json'), bot, human, new Map([['check',{stages}]]), policy, () => live);
+  let flow = open(), jobs = f.open();
+  f.io.taskAllowed = (id,target) => flow.permitsJob(id,target);
+  flow.command('!task start check feature/demo ' + revision, origin, origin.event);
+  await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length, 1);
+  const op = f.sent[0].content['riftjack.executor_request'];
+  const event = (token: string, state: string, sequence: number) => ({type:'m.room.message', sender:host, event_id:'$observation',
+    content:{msgtype:'m.text', 'm.relates_to':{rel_type:'m.thread', event_id:'$submission'},
+      'riftjack.executor_observation':{...op,token,state,sequence,request:'$submission',tail:'change destination'}}});
+  await jobs.receive(room,event('other','succeeded',2));
+  await jobs.receive(room,event(op.token,'running',1));
+  await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length,1);
+  await jobs.receive(room,event(op.token,'succeeded',2));
+  flow = open(); jobs = f.open();
+  await Promise.all([flow.pump(jobs),flow.pump(jobs)]);
+  await jobs.pump(); await jobs.receive(room,event(op.token,'succeeded',2));
+  flow = open(); jobs = f.open(); await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length,2);
+  assert.deepEqual(JSON.parse(f.sent[1].content.body.slice(('!exec '+host+' ').length)).argv,['/opt/demo/review',revision]);
+  flow.revoke(origin); live = false;
+  await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length,2);
+});
+
+test('failed build resumes its binding, validates the fix and closes it from the final receipt', async t => {
+  const {TaskWorkflows} = await import('../src/task-workflows.js');
+  const f = setup(t), head = 'a'.repeat(40), fixed = 'b'.repeat(40);
+  const run = (after:string, name:string) => ({after,action:'supervised_run',executor:'build',
+    argv:['/opt/demo/' + name,'{revision}'],timeoutSeconds:60});
+  const profile = {stages:[run('owner','test'), {after:'failed',action:'publish_task_branch'},
+    run('branch_updated','test'), run('succeeded','review'), {after:'succeeded',action:'finish_task_branch'}]};
+  const open = () => new TaskWorkflows(join(f.dir,'tasks.json'),bot,human,new Map([['repair',profile]]),
+    loadExecutorClients(f.file,f.workspace).get(bot),() => true);
+  let flow = open(), jobs = f.open(), effects = 0;
+  f.io.taskAllowed = (id,target) => flow.permitsJob(id,target);
+  flow.command('!task start repair feature/demo ' + head,origin,'$start');
+  const complete = async (state:string) => {
+    await flow.pump(jobs); await jobs.pump();
+    const op = f.sent.at(-1)!.content['riftjack.executor_request'];
+    await jobs.receive(room,{type:'m.room.message',sender:host,event_id:'$observation',content:{msgtype:'m.text',
+      'm.relates_to':{rel_type:'m.thread',event_id:'$submission'},
+      'riftjack.executor_observation':{...op,state,sequence:1,request:'$submission'}}});
+    return '$timer-' + f.notices.at(-1)!.id;
+  };
+  const publish = (event:string, action:string, branch:string, expectedTip:string) =>
+    flow.branch(jobs,{action,branch,head:fixed},origin,event,new AbortController().signal,async tip => {
+      assert.equal(tip,expectedTip); effects++; return 'confirmed';
+    });
+  const failed = await complete('failed');
+  await assert.rejects(publish('$timer-other','publish_task_branch','feature/demo',head));
+  await assert.rejects(publish(failed,'publish_task_branch','feature/other',head));
+  await publish(failed,'publish_task_branch','feature/demo',head);
+  flow = open(); jobs = f.open();
+  await assert.rejects(publish(failed,'publish_task_branch','feature/demo',head));
+  await complete('succeeded');
+  const reviewed = await complete('succeeded');
+  await publish(reviewed,'finish_task_branch','feature/demo',fixed);
+  await assert.rejects(publish(reviewed,'finish_task_branch','feature/demo',fixed));
+  assert.equal(effects,2);
+  assert.equal(f.sent.length,3);
+  assert.ok(f.sent.at(-1)!.content.body.includes(fixed));
 });

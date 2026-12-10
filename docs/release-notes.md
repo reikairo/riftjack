@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Owner-started task continuation
+
+Operators can configure bounded supervised tasks that advance on authenticated executor results. In an established owner conversation use `!task profiles` to see the configured commands. See [executor setup](executor.md#owner-started-task-continuation).
+
 ## Connector error reports
 
 Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The
@@ -19,6 +23,10 @@ the publication result includes both names.
 ## Retry offline bots
 
 If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. Other bots stay online. A Grok worker uses the same token and saved queue when its bot reconnects.
+
+## Session-bound task branches
+
+Operators can set `TASK_BRANCH_HELPER` for eligible writable bots. A direct owner turn can publish or finish a branch bound to its native session. The host helper checks the destination and lease. A resumed, previously attempted input requires a new owner turn for these actions.
 
 ## Restart while bots are busy
 
