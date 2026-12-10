@@ -32,8 +32,7 @@ room timeline, to choose a different scope explicitly.
 The selected conversation owns new registrations, approval requests and result
 notifications, including after restart. Existing records keep their original
 room and thread: select that scope to read or manage them. This does not move
-records or reuse consent across proposals. Publication still requires its full
-review and human approval; detached launch approval still prepares a launch for
+records or reuse consent across proposals. Publication uses the standing grant only on a fresh owner message in the configured home room. Shared observations can accompany that message. They confer no standing grant of their own. Otherwise the connector applies the usual review or exclusive-grant restriction; detached launch approval still prepares a launch for
 the ordinary command tool and sandbox. `!status`, `!approve` and `!cancel` stay
 in the operation's conversation. The model turn, progress and final reply remain
 in the calling conversation, so private tool results must not be quoted into a
@@ -475,4 +474,41 @@ Back up `sessions.json`, `conversation-links.json` and `shared-room-history.json
 The latter stores shared observations and read positions with private filesystem
 permissions. A changed group does not reuse another membership's observation log.
 
-[Chat commands](chat.md) · [Back to Riftjack](../README.md)
+[Authenticated report handoffs](report-handoffs.md) · [Chat commands](chat.md) · [Back to Riftjack](../README.md)
+
+### Owner-started case publications
+
+An installation using authenticated handoffs can provide
+`data/case-publication-policy.json`. Its keys name destinations. Each entry
+pins a recipient bot, repository argument, remote, URL, branch and ordered
+transitions allowed per verified handoff. The branch may contain `{case}`.
+For example:
+
+```json
+{"tracker":{"bot":"@coordinator:example.com","repository":".","remote":"origin",
+"url":"https://example.com/team/tracker.git","branch":"main","transitions":[
+{"phase":"report","name":"review"},{"phase":"report","name":"integrate","closes":true}]}}
+```
+
+In the linked coordinator's owner DM send
+`!task case {"case":"demo/0001_report","dispatch":"demo-dispatch","source":"0123456789abcdef0123456789abcdef01234567","tips":{"tracker":"fedcba9876543210fedcba9876543210fedcba98"}}`.
+Include only destinations authorized for this case. Use `"new"` only for an
+explicitly selected free ref. This command starts the coordinator turn.
+To authorize a reservation or other initial tracker update, configure its named
+transition with phase `owner-start`. In the original coordinator turn use
+`prepare_publish` with that `case_transition` and the single exact branch
+and head. The auditor receives the pinned source as the revision during this
+phase. The journal advances the same destination lease used by later handoffs.
+The operator's dispatch state must expose the same case, dispatch and source
+revision when a handoff is used. Each selected participant is bound to its
+current linked home conversation and native session.
+
+In the verified handoff turn use `prepare_publish` with a single entry in
+`branches`, naming the authorized branch and exact candidate commit. The
+existing standing grant and auditor must accept the update. For a case update
+the auditor receives an additional JSON argument containing `case`,
+`dispatch`, `source`, `phase`, handoff `revision` and `transition`. Its role
+is to check the proposed changes against this case, evidence and transition.
+The saved tip advances after each confirmed publication. A closing transition
+revokes the case. `!task pause`, `!task close` and `!cancel` revoke it from a
+bound home session. Starting a successor case requires another owner command.
