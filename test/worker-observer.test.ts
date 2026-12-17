@@ -11,7 +11,7 @@ import { State } from '../src/state.js';
 import { sessionKey, type MatrixEvent } from '../src/bridge.js';
 
 const owner = '@alice:test', bot = '@worker:test', observer = '@dyngy:test', stranger = '@eve:test';
-// Наблюдатель без права говорить: видит всё, но обратиться к агенту не может.
+// An observer without the speaker grant: sees everything but cannot address the agent.
 const mute = '@mute:test';
 const home = '!home:test', room = '!team:test';
 const event = (id: string, body: string, sender: string, mentions?: string[]): MatrixEvent => ({
@@ -37,7 +37,7 @@ function fixture(t: { after(fn: () => void): void }, opts: { requireMention?: bo
   const links = new ConversationLinks(path, join(dir, 'history.json'),
     [{ userId: bot, kind: 'grok', name: 'Worker', accessToken: 'test' }], state, owner);
   const queue = new WorkerQueue(join(dir, 'queue.sqlite'));
-  // Комнаты различаются составом: в общей есть наблюдатель, в личке владельца нет.
+  // The rooms differ in membership: the shared one has observers, the owner DM does not.
   const roomState = [...baseState, member(owner), member(bot), member(observer), member(mute)];
   const homeState = [...baseState, member(owner), member(bot)];
   const service = new WorkerService(queue, join(dir, 'uploads'), 1000, {
@@ -61,7 +61,7 @@ test('an observer who mentions the worker starts a turn, unaddressed chat does n
   assert.equal(f.queue.list().length, 0);
   await f.inbox.handle(room, event('$ask', 'worker, help me with vdd3d', observer, [bot]));
   assert.equal(f.queue.list().length, 1);
-  // Задача от наблюдателя проходит проверку доступа и выдаётся воркеру.
+  // A task from the observer passes the access check and is handed to the worker.
   const claimed = await f.service.claim();
   assert.equal(claimed!.sender, observer);
   assert.equal(claimed!.type, 'shared');
@@ -72,10 +72,10 @@ test('an observer without the speaker grant keeps no authority over the worker',
   const f = fixture(t);
   await f.inbox.handle(room, event('$mute', 'worker, do this for me', mute, [bot]));
   assert.equal(f.queue.list().length, 0);
-  assert.deepEqual(f.control, []); // наблюдателю без права говорить бот не отвечает
+  assert.deepEqual(f.control, []); // the bot does not answer an observer without the speaker grant
 
   assert.throws(() => f.links.key(bot, room, event('$mute2', 'x', mute)), /not linked/);
-  // Но его сообщение видно агенту как контекст общей комнаты.
+  // But their message is visible to the agent as shared-room context.
   await f.inbox.handle(room, event('$ask', 'worker, help', observer, [bot]));
   const claimed = await f.service.claim();
   assert.match(claimed!.text, /worker, do this for me/);
@@ -86,9 +86,9 @@ test('an unaddressed speaker message is acknowledged once and stays out of the q
   await f.inbox.handle(room, event('$plain', 'anybody here?', observer));
   assert.equal(f.queue.list().length, 0);
   assert.equal(f.control.length, 1);
-  assert.match(f.control[0], /только на обращения с упоминанием/);
-  assert.match(f.control[0], /Очередь: 0\. В работе: 0/);
-  // Подсказка не повторяется на каждое сообщение: иначе комната утонет в них.
+  assert.match(f.control[0], /only messages that mention it/);
+  assert.match(f.control[0], /Queued: 0\. Working: 0/);
+  // The hint does not repeat on every message, or the room would drown in hints.
   await f.inbox.handle(room, event('$plain2', 'hello?', observer));
   assert.equal(f.control.length, 1);
   assert.equal(f.queue.list().length, 0);
@@ -98,10 +98,10 @@ test('a speaker can ask the connector whether the agent is busy', async t => {
   const f = fixture(t);
   await f.inbox.handle(room, event('$ask', 'worker, help', observer, [bot]));
   await f.inbox.handle(room, event('$status', '!status', observer));
-  assert.equal(f.queue.list().length, 1); // команда не превратилась в задачу
+  assert.equal(f.queue.list().length, 1); // the command did not become a task
   assert.equal(f.control.length, 1);
-  assert.match(f.control[0], /Очередь: 1\. В работе: 0/);
-  // Чужая команда от спикера не исполняется и не обсуждается.
+  assert.match(f.control[0], /Queued: 1\. Working: 0/);
+  // Other commands from a speaker are neither executed nor acknowledged.
   await f.inbox.handle(room, event('$reset2', '!reset', observer));
   assert.equal(f.control.length, 1);
   assert.equal(f.queue.list().length, 1);
@@ -113,7 +113,7 @@ test('an edited speaker message gets no mention hint', async t => {
   edit.content!['m.relates_to'] = { rel_type: 'm.replace', event_id: '$plain' };
   await f.inbox.handle(room, edit);
   assert.equal(f.queue.list().length, 0);
-  assert.deepEqual(f.control, []); // правка не задача, но и совет про упоминание не к месту
+  assert.deepEqual(f.control, []); // an edit is not a task, and the mention advice is out of place too
 });
 
 test('requireMention=false never produces a mention hint', async t => {
@@ -130,7 +130,7 @@ test('requireMention=false lets every speaker message start a turn', async t => 
   await f.inbox.handle(room, event('$free', 'just asking', observer));
   assert.equal(f.queue.list().length, 1);
   assert.deepEqual(f.control, []);
-  // Команды и в этом режиме остаются владельческими.
+  // Commands stay owner-only even in this mode.
   await f.inbox.handle(room, event('$cmd', '!cancel', observer));
   assert.equal(f.queue.list().length, 1);
   assert.deepEqual(f.control, []);
@@ -140,7 +140,7 @@ test('observer commands and unconfigured senders never reach the worker', async 
   const f = fixture(t);
   await f.inbox.handle(room, event('$cancel', '!cancel', observer, [bot]));
   assert.equal(f.queue.list().length, 0);
-  assert.deepEqual(f.control, []); // команда наблюдателя не исполняется
+  assert.deepEqual(f.control, []); // the observer's command is not executed
   await f.inbox.handle(room, event('$reset', '!reset', observer, [bot]));
   assert.equal(f.queue.list().length, 0);
   await f.inbox.handle(room, event('$eve', 'let me in', stranger, [bot]));

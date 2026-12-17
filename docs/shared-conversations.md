@@ -216,6 +216,18 @@ on a room lists additional exact Matrix IDs, such as a command executor and its
 host owner. These participants must also have joined. Their text and attachments
 are available as observations, but they cannot control the agents, provide
 approvals or obtain peer credit. Generic observers cannot start turns by mentioning agents.
+An optional `speakers` subset of `observers` lets those humans address the agents
+directly. Speaking is a double grant: the sender must be listed as a speaker of
+that particular room and also hold connector access in `allowed-users.json`
+(global or per-bot). By default a speaker starts a turn only by mentioning the
+agent; an unaddressed message stays conversation, is kept in the room history
+and reaches the agent as context on the next turn. The connector acknowledges
+such a message with a mention hint and a queue summary at most once per ten
+minutes per speaker per room, and a speaker can send `!status` to repeat that
+summary on demand. Set `"requireMention": false` on the room to let every
+speaker text message start a turn. All other connector commands remain
+owner-only, and message edits never start turns or produce hints. Speakers must
+be distinct configured observers; anything else fails validation at startup.
 An optional `executors` subset of `observers` enables correlated job-result
 notifications from the [model-free command executor](executor.md), including
 explicitly requested progress wakes. Only the agent that sent the recorded job
