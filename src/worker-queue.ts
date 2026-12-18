@@ -20,13 +20,17 @@ export type WorkerTask = {
   context?: { room: string; type: 'private' | 'shared'; agents: string[]; key: string; session: string; binding: string };
   prompt?: string; roomOperations?: string[];
   initiative?: boolean;
+  // Set when a running turn pulled this message into itself instead of leaving
+  // it for a separate turn; such a task is closed with a silent NO_REPLY.
+  absorbed?: boolean; progressCount?: number; progressEventId?: string;
 };
 
 // One database per bot; only the connector opens it. A committed enqueue precedes
 // the Matrix sync checkpoint. Replies and outbound transaction IDs survive restarts.
 export class WorkerQueue {
   private db: DatabaseSync;
-  constructor(file: string, private now = Date.now, readonly leaseMs = 300_000) {
+  constructor(file: string, private now = Date.now, readonly leaseMs = 300_000,
+    readonly progressLimit = 2000) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     try {
@@ -88,6 +92,35 @@ export class WorkerQueue {
     const task = this.checkLease(id, lease);
     if (task.prompt === undefined) { task.prompt = prompt; this.save(task); }
     return task.prompt;
+  }
+  // Queued messages, readable while another task holds the lease, so a running
+  // turn can pull a correction into itself instead of answering it separately.
+  pendingTasks(conversation?: string): WorkerTask[] {
+    return this.list('queued').filter(task => !conversation || task.conversation === conversation);
+  }
+  absorb(id: string, parent: WorkerTask): WorkerTask {
+    const task = this.get(id);
+    if (task.id === parent.id) throw new WorkerError(400, 'A task cannot absorb itself.');
+    if (task.status !== 'queued') throw new WorkerError(409, 'Only a queued task can be absorbed into the running turn.');
+    // The absorbed task shares the running turn's lease, so it cannot be claimed
+    // separately; if that lease lapses, both return to the queue together.
+    task.status = 'leased'; task.lease = parent.lease; task.leaseUntil = parent.leaseUntil;
+    task.attempt++; task.absorbed = true; this.save(task);
+    return task;
+  }
+  progressPart(id: string, lease: string): number {
+    const task = this.checkLease(id, lease);
+    const part = (task.progressCount ?? 0) + 1;
+    // Status lines edit one message, so this counts updates rather than messages:
+    // enough for every step of a multi-hour turn plus the worker's heartbeats.
+    if (part > this.progressLimit) throw new WorkerError(400, 'Progress message limit reached for this task.');
+    task.progressCount = part; this.save(task);
+    return part;
+  }
+  setProgressEvent(id: string, lease: string, eventId: string | undefined) {
+    const task = this.checkLease(id, lease);
+    if (eventId === undefined) delete task.progressEventId; else task.progressEventId = eventId;
+    this.save(task);
   }
   hasEvent(eventId: string) { return !!this.db.prepare('SELECT id FROM jobs WHERE event_id = ?').get(eventId); }
   get pending(): boolean {

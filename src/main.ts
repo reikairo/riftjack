@@ -490,12 +490,20 @@ async function main() {
     const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
     const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;
     const turnReaction = new TurnReaction(state, account.userId, {
-      send: (room, eventId) => client.sendRawEvent(room, 'm.reaction', {
-        'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key: '🟦' },
+      send: (room, eventId, key) => client.sendRawEvent(room, 'm.reaction', {
+        'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key },
       }),
-      remove: (room, eventId) => client.redactEvent(room, eventId),
     }, linkedAgent?.home);
     const turnStarted = () => turnReaction.started();
+    // 👀 means "this message is with the model now". The worker signals it, so the
+    // marker tracks the model call rather than the moment the task was claimed.
+    const turnThinking = (room: string, eventId: string, sender: string) =>
+      turnReaction.thinking(room, eventId, async target => {
+        if (!config.turnCompletionReactions || stopping || restart.pending) return false;
+        const permitted = target === room ? await privateRoom(target, sender)
+          : !!linkedAgent && await isPrivateRoom(client, target, account.userId, linkedAgent.owner, authorized);
+        return permitted && !stopping && !restart.pending;
+      });
     const turnCompleted = (room: string, eventId: string, sender: string, idle = () => bridge instanceof Bridge && !bridge.pendingTurns) =>
       turnReaction.completed(room, eventId, async target => {
         if (!config.turnCompletionReactions || stopping || restart.pending || !idle()) return false;
@@ -515,6 +523,18 @@ async function main() {
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new PublicError('Invalid Grok worker token file.');
       const workerLinks = linkedAgent ? links : undefined;
       const receipts = new DeliveryReceipts(join(workerDir, 'room-receipts.json'));
+      // The worker sees room ids only; a display name is what the human calls the
+      // room. Cached per room so claiming does not re-read state every message.
+      const roomNames = new Map<string, { name: string | undefined; at: number }>();
+      const roomTitle = async (task: import('./worker-queue.js').WorkerTask) => {
+        const cached = roomNames.get(task.room);
+        if (cached && Date.now() - cached.at < 600_000) return cached.name;
+        const state = await client.getRoomState(task.room);
+        const raw = state.find(e => e.type === 'm.room.name' && e.state_key === '')?.content?.name;
+        const name = typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 200) : undefined;
+        roomNames.set(task.room, { name, at: Date.now() });
+        return name;
+      };
       const workerAllowed = (task: import('./worker-queue.js').WorkerTask) => workerTaskAllowed(task, {
         bot: account.userId, links: workerLinks, state, stopping: () => stopping || restart.pending, allowed: privateRoom,
       });
@@ -554,6 +574,37 @@ async function main() {
             key: context.key, session: task.context!.session, thread: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, 'rooms'),
             config.maxMediaBytes)(input, signal, outbox);
         } : undefined,
+        progress: async (task, text, part, notice, replaceEventId) => {
+          if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
+          const relation = task.event.content?.['m.relates_to'];
+          const thread = relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string'
+            ? { rel_type: 'm.thread', event_id: relation.event_id } : undefined;
+          const parts = replyContent(text, true, false, notice ? 'm.notice' : 'm.text');
+          if (replaceEventId) {
+            // Правка одного и того же события: комната видит живую строку статуса,
+            // а не транскрипт каждого шага.
+            const first = parts[0] as Record<string, unknown> | undefined;
+            if (!first) return undefined;
+            const edit = await client.crypto.encryptRoomEvent(task.room, 'm.room.message', {
+              msgtype: first.msgtype, body: '* ' + String(first.body ?? ''), 'm.new_content': first,
+              'm.relates_to': { rel_type: 'm.replace', event_id: replaceEventId },
+            });
+            const edited = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) +
+              '/send/m.room.encrypted/' + encodeURIComponent(queue.transaction(task.id, 1000 + part * 100)), null, edit);
+            return edited.event_id as string;
+          }
+          let eventId: string | undefined;
+          for (const [index, content] of parts.entries()) {
+            const encrypted = await client.crypto.encryptRoomEvent(task.room, 'm.room.message',
+              { ...content, 'm.relates_to': replyRelation(thread, undefined) });
+            // Progress transactions live above the reply's range, so retrying a
+            // progress message cannot collide with the final answer.
+            const result = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) +
+              '/send/m.room.encrypted/' + encodeURIComponent(queue.transaction(task.id, 1000 + part * 100 + index)), null, encrypted);
+            eventId = result.event_id as string;
+          }
+          return eventId;
+        },
         receive: task => task.event.content?.file ? media.receive(task.event.content, task.conversation, AbortSignal.timeout(60_000), async () => {
           if (!(await workerAllowed(task))) throw new PublicError('Worker attachment withheld because access or room privacy changed.');
         }) : Promise.resolve(undefined),
@@ -572,6 +623,21 @@ async function main() {
           const result = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) + '/send/m.room.encrypted/' + encodeURIComponent(transaction), null, encrypted);
           return result.event_id as string;
         },
+        roomTitle,
+        replyContext: async (task, eventId) => {
+          if (!(await workerAllowed(task))) throw new PublicError('Worker reply context withheld because access or room privacy changed.');
+          // reactionTarget расшифровывает цель, поэтому агент видит содержимое
+          // родительского сообщения, а не только его идентификатор.
+          const target = await reactionTarget(task.room, eventId);
+          if (!target) return undefined;
+          const content = (target.content ?? {}) as Record<string, unknown>;
+          const body = typeof content.body === 'string' ? content.body.slice(0, 1000) : undefined;
+          return { eventId,
+            ...(typeof target.sender === 'string' && { sender: target.sender }),
+            ...(typeof content.msgtype === 'string' && { msgtype: content.msgtype }),
+            ...(body !== undefined && { body }) };
+        },
+        signal: async task => { await turnThinking(task.room, task.event.event_id!, task.event.sender!); },
         started: turnStarted,
         completed: (task, eventId) => turnCompleted(task.room, eventId, task.event.sender!,
           () => !queue.list().some(task => ['queued', 'leased', 'replied'].includes(task.status))),

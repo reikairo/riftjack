@@ -329,3 +329,160 @@ test('cross-room attachment bytes are withheld if target access changes after do
   t.after(() => service.stop());
   await assert.rejects(service.rooms(task.id, task.lease!, { action: 'receive_attachment', room, event_id: '$image' }), /destination access/);
 });
+
+test('a running turn pulls a queued correction of its own conversation into itself', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$first', 'first question'));
+  const task = (await f.worker.claim())!;
+  await f.inbox.handle(home, event('$correction', 'no, take approach X'));
+  // The correction stays queued instead of being served while the lease is live.
+  assert.equal(await f.worker.claim(), null);
+  const listed = (await f.worker.pending(task.id, task.lease!)).tasks;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].eventId, '$correction'); assert.match(listed[0].text, /approach X/);
+  const absorbed = await f.worker.absorb(task.id, task.lease!, listed[0].id);
+  assert.equal(absorbed.status, 'leased'); assert.equal(absorbed.lease, task.lease);
+  assert.equal(absorbed.eventId, '$correction'); assert.match(absorbed.text, /approach X/);
+  assert.equal((await f.worker.pending(task.id, task.lease!)).tasks.length, 0);
+  // The turn that absorbed it answers for both, so its own reply stays silent.
+  await f.worker.complete(absorbed.id, absorbed.lease!, { text: 'NO_REPLY' });
+  while (f.worker.busy) await new Promise(r => setTimeout(r, 1));
+  const stored = f.queue.get(absorbed.id);
+  assert.equal(stored.status, 'delivered'); assert.equal(f.sent, 0);
+  assert.deepEqual(await prepareWorkerReply(stored, bot, f.links, { authorize: async () => {},
+    file: async () => assert.fail(), encrypt: async () => assert.fail() }), []);
+  await assert.rejects(f.worker.pending(task.id, 'stale'), /Lease expired/);
+  await assert.rejects(f.worker.absorb(task.id, task.lease!, task.id), /cannot absorb itself/);
+  await assert.rejects(f.worker.absorb(task.id, task.lease!, 'not-a-task'), /queued task id/);
+});
+
+test('claim hands the worker the room display name and survives a failed lookup', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$named', 'first'));
+  const base = { allowed: async () => true, receive: async () => undefined, prepare: async () => [],
+    send: async () => {}, report: () => {} };
+  const named = new WorkerService(f.queue, join(f.dir, 'titles-a'), 100,
+    { ...base, roomTitle: async task => task.room === home ? 'Vdd3d' : undefined });
+  const broken = new WorkerService(f.queue, join(f.dir, 'titles-b'), 100,
+    { ...base, roomTitle: async () => { throw new Error('room state unavailable'); } });
+  t.after(() => { named.stop(); broken.stop(); });
+  const first = (await named.claim())!;
+  assert.equal(first.roomName, 'Vdd3d');
+  await named.release(first.id, first.lease!);
+  // Название — удобство, а не условие работы: сбой поиска не роняет выдачу задачи.
+  const second = (await broken.claim())!;
+  assert.equal(second.id, first.id);
+  assert.equal(second.roomName, undefined);
+});
+
+test('the worker marks a message as sent to the model, and only with a known phase', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$mark', 'do it'));
+  const task = (await f.worker.claim())!;
+  await assert.rejects(f.worker.signal(task.id, task.lease!, 'sent_to_model'), /not configured/);
+  const marked: string[] = [];
+  const service = new WorkerService(f.queue, join(f.dir, 'signals'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    signal: async marked_task => { marked.push(marked_task.event.event_id!); },
+  });
+  t.after(() => service.stop());
+  assert.deepEqual(await service.signal(task.id, task.lease!, 'sent_to_model'),
+    { marked: true, phase: 'sent_to_model', eventId: '$mark' });
+  assert.deepEqual(marked, ['$mark']);
+  await assert.rejects(service.signal(task.id, task.lease!, 'thinking'), /Unknown signal phase/);
+  await assert.rejects(service.signal(task.id, 'stale', 'sent_to_model'), /Lease expired/);
+});
+
+test('a synthetic notice is acknowledged without a reaction to its invented event', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$wake-source', 'do it'));
+  const leased = (await f.worker.claim())!;
+  const source = f.queue.checkLease(leased.id, leased.lease!);
+  // Пробуждение initiative несёт синтетический event_id, которого нет на homeserver:
+  // реакция на него отклоняется M_UNKNOWN, поэтому signal отвечает без реакции.
+  const wake = workerInitiative(source, 'wake note', '$worker-initiative-test', bot, f.links);
+  const added = f.queue.enqueueInitiative(wake, 60_000);
+  await f.worker.complete(source.id, source.lease!, { text: 'NO_REPLY' });
+  const marked: string[] = [];
+  const service = new WorkerService(f.queue, join(f.dir, 'synthetic-signals'), 100, {
+    initiative: { intervalMs: 60_000, prepare: (source, text, id) => workerInitiative(source, text, id, bot, f.links) },
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    signal: async marked_task => { marked.push(marked_task.event.event_id!); },
+  });
+  t.after(() => service.stop());
+  const task = (await service.claim())!;
+  assert.equal(task.id, added.id);
+  assert.deepEqual(await service.signal(task.id, task.lease!, 'sent_to_model'), { marked: false, phase: 'sent_to_model' });
+  assert.deepEqual(marked, []);
+});
+
+test('progress updates are bounded per task', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'progress-bound-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const queue = new WorkerQueue(join(dir, 'queue.sqlite'), Date.now, 300_000, 3);
+  t.after(() => queue.close());
+  const claimed = queue.claim(queue.enqueue(home, event('$bound'), 'conv')!.id)!;
+  assert.deepEqual([1, 2, 3].map(() => queue.progressPart(claimed.id, claimed.lease!)), [1, 2, 3]);
+  assert.throws(() => queue.progressPart(claimed.id, claimed.lease!), /limit reached/);
+});
+
+test('claim reports the message a reply points at, and nothing for a plain message', async t => {
+  const f = fixture(t);
+  const replied = event('$reply', 'what about this one?', owner);
+  replied.content!['m.relates_to'] = { 'm.in_reply_to': { event_id: '$photo' } };
+  await f.inbox.handle(home, replied);
+  const service = new WorkerService(f.queue, join(f.dir, 'reply-context'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    replyContext: async (_task, eventId) => ({ eventId, sender: bot, msgtype: 'm.image', body: 'eps_tau_re5000.png' }),
+  });
+  t.after(() => service.stop());
+  const first = (await service.claim())!;
+  assert.deepEqual(first.replyTo, { eventId: '$photo', sender: bot, msgtype: 'm.image', body: 'eps_tau_re5000.png' });
+  // Снимаем первую задачу: release вернул бы её в очередь, и следующий claim
+  // достал бы её же вместо нового сообщения.
+  f.queue.cancel(first.id);
+  await f.inbox.handle(home, event('$plain', 'and now without a reply', owner));
+  const second = (await service.claim())!;
+  assert.equal(second.text, 'and now without a reply');
+  assert.equal(second.replyTo, undefined);
+});
+
+test('a leased turn posts progress, edits only its own status line, and stays in bounds', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$work', 'do the work'));
+  const task = (await f.worker.claim())!;
+  await assert.rejects(f.worker.progress(task.id, task.lease!, 'step one'), /not configured/);
+  const posted: string[] = [];
+  const service = new WorkerService(f.queue, join(f.dir, 'progress'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    progress: async (_task, text, part, notice, replaceEventId) => {
+      posted.push(part + ':' + text + ':' + (notice ? 'notice' : 'text') + ':' + (replaceEventId ?? 'new'));
+      return '$progress' + part;
+    },
+  });
+  t.after(() => service.stop());
+  // Слова агента — новое событие; строка статуса правит первую строку статуса.
+  assert.deepEqual(await service.progress(task.id, task.lease!, '  step one  '),
+    { sent: true, part: 1, edited: false, eventId: '$progress1' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status two', true, true),
+    { sent: true, part: 2, edited: false, eventId: '$progress2' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status three', true, true),
+    { sent: true, part: 3, edited: true, eventId: '$progress3' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'agent words'),
+    { sent: true, part: 4, edited: false, eventId: '$progress4' });
+  // После собственного сообщения строка статуса начинается заново, ниже по ленте.
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status five', true, true),
+    { sent: true, part: 5, edited: false, eventId: '$progress5' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status six', true, true),
+    { sent: true, part: 6, edited: true, eventId: '$progress6' });
+  assert.deepEqual(posted, ['1:step one:text:new', '2:status two:notice:new',
+    '3:status three:notice:$progress2', '4:agent words:text:new',
+    '5:status five:notice:new', '6:status six:notice:$progress5']);
+  await assert.rejects(service.progress(task.id, task.lease!, 'x', 'yes'), /boolean/);
+  await assert.rejects(service.progress(task.id, task.lease!, 'x', true, 'yes'), /boolean/);
+  await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
+  await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
+  for (let part = 7; part <= 12; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
+  await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
+  assert.equal(f.sent, 0);
+});
