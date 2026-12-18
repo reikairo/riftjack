@@ -7,8 +7,12 @@ import { WorkerError, type WorkerQueue, type WorkerTask } from './worker-queue.j
 import type { WorkerService } from './worker-service.js';
 import { reactionFeedback, type ReactionReader } from './reaction-feedback.js';
 
+// How often the mention hint may repeat for one speaker in one room.
+const HINT_INTERVAL_MS = 10 * 60_000;
+
 export class WorkerBridge {
   private stopped = false;
+  private hints = new Map<string, number>();
   constructor(private options: { botId: string; authorized: (sender: string) => boolean;
     privateRoom: (room: string, sender: string) => Promise<boolean>; queue: WorkerQueue;
     reactionTarget?: ReactionReader; links?: ConversationLinks; since?: number;
@@ -47,6 +51,8 @@ export class WorkerBridge {
           !o.authorized(shared.owner) || !(await o.privateRoom(room, shared.owner))) return;
       links!.observe(o.botId, room, event);
       if (event.sender !== shared.owner) {
+        if (this.speakerTurn(shared, event)) { this.enqueue(room, event); return; }
+        await this.speakerFeedback(room, event, shared);
         links!.mention(o.botId, room, event, notice => this.enqueue(room, notice));
         return;
       }
@@ -93,6 +99,57 @@ export class WorkerBridge {
     }
     if (body.length > 16_000) { await o.reply(room, event, 'Messages must be at most 16,000 characters.'); return; }
     this.enqueue(room, event);
+  }
+  // A configured human speaker may address the agent directly, but only by
+  // mentioning it: the room belongs to its owner, so an unaddressed message is
+  // conversation rather than a task. Connector commands stay owner-only, and a
+  // speaker never reaches them through this path.
+  private speakerTurn(shared: NonNullable<ReturnType<ConversationLinks['room']>>, event: MatrixEvent): boolean {
+    const o = this.options, content = event.content;
+    return !!shared.speakers?.includes(event.sender!) && o.authorized(event.sender!) &&
+      event.type === 'm.room.message' && content?.msgtype === 'm.text' &&
+      typeof content.body === 'string' && !content.body.trim().startsWith('!') &&
+      content['m.relates_to']?.rel_type !== 'm.replace' &&
+      (shared.requireMention === false || !!content['m.mentions']?.user_ids?.includes(o.botId));
+  }
+  // A speaker should not have to guess whether the agent is alive and heard
+  // them: !status answers immediately, and a message that did not start a turn
+  // gets one rare hint that it is still kept in the room history. Strangers and
+  // observers without the speaker grant get nothing.
+  private async speakerFeedback(room: string, event: MatrixEvent,
+    shared: NonNullable<ReturnType<ConversationLinks['room']>>): Promise<void> {
+    const o = this.options, content = event.content;
+    if (!shared.speakers?.includes(event.sender!) || !o.authorized(event.sender!) ||
+        event.type !== 'm.room.message' || content?.msgtype !== 'm.text' ||
+        typeof content.body !== 'string' || content[NOTICE]) return;
+    const body = content.body.trim();
+    if (body.startsWith('!') && body !== '!status') return;
+    // An edit never becomes a task, but the mention hint is out of place here
+    // too: otherwise the human gets advice that does not match the room rules.
+    if (content['m.relates_to']?.rel_type === 'm.replace') return;
+    if (shared.requireMention === false) return;
+    try {
+      if (body === '!status') { await o.reply(room, event, this.statusText(room, event)); return; }
+      const throttle = room + '\n' + event.sender, now = Date.now();
+      if (now - (this.hints.get(throttle) ?? 0) < HINT_INTERVAL_MS) return;
+      if (this.hints.size >= 100) this.hints.clear();
+      this.hints.set(throttle, now);
+      await o.reply(room, event, 'The bot answers only messages that mention it in this room. '
+        + 'Your message is not lost: it is saved in the room history and will reach the agent '
+        + 'in full on the next turn. ' + this.statusText(room, event)
+        + ' Send !status to see this summary again.');
+    } catch { /* a hint is not worth crashing the connector */ }
+  }
+  private statusText(room: string, event: MatrixEvent): string {
+    const o = this.options, links = o.links;
+    let session: string;
+    try { session = links ? links.key(o.botId, room, event) : sessionKey(room, event); }
+    catch { return 'Queue status is unavailable right now.'; }
+    const tasks = o.queue.list().filter(task => task.conversation.startsWith(session + '\n'));
+    const queued = tasks.filter(task => task.status === 'queued' || (task.status === 'leased' && task.leaseUntil! <= Date.now())).length;
+    const working = tasks.filter(task => task.status === 'leased' && task.leaseUntil! > Date.now()).length;
+    const sending = tasks.filter(task => task.status === 'replied').length;
+    return `Queued: ${queued}. Working: ${working}. Awaiting delivery: ${sending}.`;
   }
   private enqueue(room: string, event: MatrixEvent) {
     const o = this.options, links = o.links;
