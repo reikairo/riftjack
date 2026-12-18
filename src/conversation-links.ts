@@ -11,8 +11,18 @@ import { isPrivateRoomState, roomRead } from './private-room.js';
 import { PEER_CREDIT, MENTION_REPLY_LIMIT, peerMentionReminder } from './routing-instructions.js';
 export { PEER_CREDIT, MENTION_REPLY_LIMIT } from './routing-instructions.js';
 
-type Agent = { bot: string; owner: string; home: string; session: string; thread?: string };
-type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[]; addresses?: Record<string, string[]>; strictRoster?: boolean };
+type Agent = { bot: string; owner: string; home: string; session: string; thread?: string;
+  // Each linked room keeps its own session instead of sharing the agent's home
+  // one: rooms stop bleeding context into each other, like two terminals in one
+  // directory. The workspace on disk stays shared.
+  perRoomSessions?: boolean };
+type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[]; addresses?: Record<string, string[]>; strictRoster?: boolean;
+  // Observers whose messages may address the agents directly. Observation alone
+  // grants no authority; speaking is a separate, explicit grant.
+  speakers?: string[];
+  // False lets every speaker message start a turn; by default a speaker has to
+  // mention the agent, so ordinary conversation in the room does not wake it.
+  requireMention?: boolean };
 type Configuration = { version: 1; agents: Agent[]; rooms: Room[] };
 type Entry = { seq: number; id: string; sender: string; role: 'human' | 'agent' | 'participant'; body: string; type: string; reply?: string };
 type Cursor = { seq: number; offset: number };
@@ -111,6 +121,7 @@ export class ConversationLinks {
           typeof agent.session !== 'string' || !agent.session ||
           (agent.thread !== undefined && (typeof agent.thread !== 'string' || !agent.thread.startsWith('$'))) ||
           !account || !['codex', 'claude', 'pi', 'grok'].includes(account.kind)) throw new PublicError('Link an existing Codex, Claude, Pi or Grok bot to its owner and original DM session.');
+      if (agent.perRoomSessions !== undefined && typeof agent.perRoomSessions !== 'boolean') throw new PublicError('perRoomSessions must be a boolean.');
       this.assertSession(agent);
     }
     if (!unique(c.agents.map(a => this.anchor(a))) || !unique(c.agents.map(a =>
@@ -140,6 +151,8 @@ export class ConversationLinks {
         }
         this.addresses.set(room.room, aliases.sort((a, b) => b.value.length - a.value.length));
       }
+      if (room.speakers !== undefined && (!Array.isArray(room.speakers) || !room.speakers.every(id => matrixUser(id) && room.observers?.includes(id)) || !unique(room.speakers))) throw new PublicError('Speakers must be distinct configured observers.');
+      if (room.requireMention !== undefined && typeof room.requireMention !== 'boolean') throw new PublicError('requireMention must be a boolean.');
       for (const bot of room.bots) {
         if (accounts.some(a => a.userId === bot) && !c.agents.some(a => a.bot === bot)) throw new PublicError('Every local participant in a shared room must have an explicit session link.');
       }
@@ -236,15 +249,31 @@ export class ConversationLinks {
     return true;
   }
   private anchor(a: Agent) { return JSON.stringify([a.home, a.owner, a.thread ?? null]); }
+  // With per-room sessions a shared room is its own conversation for everyone in
+  // it: the key names the room, not the sender, so the owner and a speaker share
+  // one history and one turn queue in that room.
+  private sessionAnchor(a: Agent, room: string) {
+    return a.perRoomSessions && room !== a.home ? JSON.stringify([room, a.owner, a.thread ?? null]) : this.anchor(a);
+  }
   private assertSession(a: Agent) {
     const kind = this.accounts.find(account => account.userId === a.bot)!.kind as 'codex' | 'claude' | 'pi' | 'grok';
     if (this.state.session(this.anchor(a))[kind] !== a.session) throw new PublicError('Linked session is missing or changed. Restore its state or explicitly reconfigure the link; no replacement session was created.');
   }
+  // Who may speak in the agent's pinned session: its owner, in the agent's home
+  // or in any shared room it is linked to, plus the humans explicitly listed as
+  // speakers of that particular shared room. An observer who is not a speaker
+  // only contributes context and keeps no authority over the agent.
+  private speaker(bot: string, room: string, sender: string | undefined): boolean {
+    const a = this.agent(bot);
+    if (!a || !sender) return false;
+    if (sender === a.owner) return room === a.home || !!this.room(bot, room);
+    return this.room(bot, room)?.speakers?.includes(sender) === true;
+  }
   key(bot: string, room: string, event: MatrixEvent): string {
     const a = this.agent(bot);
-    if (!a || event.sender !== a.owner || (room !== a.home && !this.room(bot, room))) throw new PublicError('This conversation is not linked to the agent.');
+    if (!a || !this.speaker(bot, room, event.sender)) throw new PublicError('This conversation is not linked to the agent.');
     this.assertSession(a);
-    return this.anchor(a);
+    return this.sessionAnchor(a, room);
   }
   roomPermitted(bot: string, room: string, state: RoomState, view: RoomView = 'state') {
     const agent = this.agent(bot), shared = this.room(bot, room);
@@ -255,8 +284,8 @@ export class ConversationLinks {
   }
   async allowed(bot: string, room: string, sender: string, getState: () => Promise<RoomState>): Promise<boolean> {
     const a = this.agent(bot);
-    if (!a || sender !== a.owner) return false;
     const shared = this.room(bot, room);
+    if (!a || !this.speaker(bot, room, sender)) return false;
     if (room !== a.home && !shared) return false;
     const state = await roomRead(getState);
     const permitted = this.roomPermitted(bot, room, state);
@@ -611,7 +640,10 @@ export class ConversationLinks {
     const trigger = event.content?.[AGENT_TRIGGER], notice = event.content?.[NOTICE];
     const shared = this.room(bot, room);
     const shownBefore = !!trigger && !!shared && this.shownBefore(bot, room, trigger.events?.length ? trigger.events : [trigger.event]);
-    const rooms = steering ? [] : shared ? [shared] : this.config.rooms.filter(r => r.bots.includes(bot));
+    // With per-room sessions a turn never pulls unread messages from other rooms.
+    const agent = this.agent(bot);
+    const rooms = steering || agent?.perRoomSessions ? (shared ? [shared] : [])
+      : shared ? [shared] : this.config.rooms.filter(r => r.bots.includes(bot));
     const unread: (Entry & { room: string; offset: number; continues: boolean })[] = [];
     const delivery: Delivery = {}, connectorNotes: string[] = [];
     let budget = OBSERVATION_BUDGET, remainingMessages = 0;
