@@ -219,6 +219,14 @@ It is saved before the Matrix sync checkpoint advances. A busy agent receives it
 when available; a failed notification turn recovers after restart. Repeated events
 are deduplicated. No human follow-up is needed.
 
+New Matrix completion events in shared executor rooms include the final job
+state in `riftjack.executor_result.state`. The `reason` is `completed` and the
+state is `succeeded`, `failed`, `cancelled`, `timed_out` or `output_limit`.
+Jobs cancelled before launch report `cancelled` even without an exit code.
+Events queued before the executor upgrade may omit `state`. The agent's
+background notification includes the executor's message without a separate
+`state` field.
+
 When an agent sends a command with `room_messages`, Riftjack saves the originating
 chat and thread locally. Completion and progress resume the agent there, so its
 discussion and approval requests stay with the task. Commands and execution logs

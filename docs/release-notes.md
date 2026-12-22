@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Shared executor results
+
+New Matrix completion events in [shared executor rooms](executor.md#link-an-existing-agent-room)
+include the final job state in `riftjack.executor_result.state`, even for jobs
+cancelled before launch. Events queued before the executor upgrade may omit `state`.
+
 ## Messages during a busy turn
 
 When the live update buffer fills, Riftjack queues your messages in order
