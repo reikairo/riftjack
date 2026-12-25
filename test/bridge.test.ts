@@ -7,6 +7,7 @@ import { detachedApproval } from './fixtures/detached-approval.js';
 import { AGENT_TRIGGER, Bridge, messageParts, sessionKey, type Backend, type MatrixEvent, type Mode } from '../src/bridge.js';
 import { isPrivateRoom, sendReplyPart } from '../src/private-room.js';
 import { State } from '../src/state.js';
+import { configureOwnerDiagnostics, reportDiagnostic } from '../src/diagnostics.js';
 import { RunJournal } from '../src/run-journal.js';
 import { RestartController, RESTART_EXIT_CODE } from '../src/restart.js';
 import { Accounts, provision } from '../src/accounts.js';
@@ -464,6 +465,84 @@ test('new human messages share one early quota check and receive the result in t
     ['$first', 'Answer to First question'], ['$second', 'Answer to Second question'], ['$third', 'Answer to Third question'],
   ]);
   assert.deepEqual(f.state.recoverable(bot), []);
+});
+
+test('a failed quota check explains the cause only to the private owner and keeps the queue for recovery', async t => {
+  const failure = new OwnerDiagnosticError('Codex could not verify CODEX_NETWORK_ALLOW.', 'private backend details');
+  const started = gate(), finish = gate();
+  const replies: [string, string][] = [], reports: unknown[] = [];
+  let failing = true;
+  const f = fixture(t, 'codex', async (_mode, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    if (hooks?.quotaCheck && failing) {
+      started.release();
+      await finish.promise;
+      throw failure;
+    }
+    hooks?.submittingInput?.();
+    return hooks?.quotaCheck ? 'OK' : prompt;
+  }, true, {
+    recoverMessages: true, shared: room => room === '!team:test', isAuthorized: () => true,
+    reply: async (_room, e, text) => { replies.push([e.event_id!, text]); },
+    report: (error, operation) => reports.push([error, operation]),
+  });
+  f.state.postponeQuotaCheck('@bot:test');
+  const check = f.bridge.handle('!team:test', event('Team', '$team'));
+  await started.promise;
+  await f.bridge.handle('!home:test', event('Home', '$home'));
+  await f.bridge.handle('!guest:test', { ...event('Guest', '$guest'), sender: '@guest:test' });
+  finish.release();
+  await check;
+  assert.deepEqual(reports, [[failure, 'quota.check']]);
+  assert.deepEqual(replies.map(([id]) => id), ['$team', '$home', '$guest']);
+  for (const [id, text] of replies) {
+    assert.match(text, /check failed.*queued.*retry automatically/i);
+    assert.doesNotMatch(text, /exhausted|private backend details/i);
+    assert.equal(text.includes('CODEX_NETWORK_ALLOW'), id === '$home');
+    assert.equal(text.includes('Next scheduled check'), id === '$home');
+  }
+  const saved = new State(f.file);
+  assert.ok(saved.quotaExhausted('@bot:test'));
+  assert.equal(saved.recoverable('@bot:test').length, 3);
+  failing = false;
+  await f.bridge.handle('!home:test', event('Retry', '$retry'));
+  assert.deepEqual(replies.slice(3), [['$team', 'Team'], ['$home', 'Home'], ['$guest', 'Guest'], ['$retry', 'Retry']]);
+  assert.equal(f.state.quotaExhausted('@bot:test'), false);
+});
+
+test('an automatic quota check reports startup failures even with no new message', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const failure = new Error('private startup details');
+  const reports: unknown[] = [];
+  t.mock.method(console, 'error', () => {});
+  configureOwnerDiagnostics((error, context) => reports.push([error, context.operation]));
+  t.after(() => configureOwnerDiagnostics(undefined));
+  const f = fixture(t, 'codex', async (_mode, _prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    if (hooks?.quotaCheck) throw failure;
+    hooks?.submittingInput?.();
+    throw new UsageLimitError('Quota exhausted');
+  }, true, {
+    recoverMessages: true, status: () => 'Ready',
+    report: (error, operation = 'bot.operation') => reportDiagnostic(error, { operation }),
+  });
+  await f.bridge.handle('!home:test', event());
+  assert.deepEqual(reports, []);
+  t.mock.timers.tick(15 * 60_000);
+  await f.bridge.drainQueued();
+  assert.deepEqual(reports, [[failure, 'quota.check']]);
+  assert.equal(f.replies.length, 1);
+  assert.equal(f.state.quotaRetryReady('@bot:test'), false);
+  await f.bridge.handle('!home:test', event('!status', '$status'));
+  assert.match(f.replies.at(-1)!, /paused.*quota check/);
+  assert.doesNotMatch(f.replies.at(-1)!, /exhausted|private startup details/);
+});
+
+test('a quota check that returns without submitting input cannot release the queue', async t => {
+  const f = fixture(t, 'codex', async () => 'OK', true, { recoverMessages: true });
+  f.state.postponeQuotaCheck('@bot:test');
+  await f.bridge.handle('!home:test', event());
+  assert.match(f.replies[0], /did not submit.*queued/);
+  assert.ok(f.state.quotaExhausted('@bot:test'));
+  assert.equal(f.state.recoverable('@bot:test').length, 1);
 });
 
 test('a human check requested while the previous turn is finishing runs as soon as the bot is free', async t => {

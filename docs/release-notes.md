@@ -4,6 +4,17 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Codex quota recovery and attachment repair
+
+With `CODEX_NETWORK_ALLOW` set, Codex can now check quota and correct missing
+attachment paths. Both service turns run read-only with sandbox networking
+disabled. Ordinary turns keep their configured network access.
+
+If a quota check fails, Riftjack keeps the queue paused and retries automatically.
+The owner's private reply explains the failure. Owner diagnostics also cover
+scheduled checks. Only a provider quota refusal triggers the exhausted-quota
+message.
+
 ## Messages during a busy turn
 
 When the live update buffer fills, Riftjack queues your messages in order

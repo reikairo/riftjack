@@ -101,7 +101,7 @@ type Options = {
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
   // Account usage and limits of the engine.
   usage?: (signal: AbortSignal) => Promise<string>;
-  report: (error: unknown) => void;
+  report: (error: unknown, operation?: string) => void;
   // Compaction notices may be routed to a private home while work runs in a shared room.
   compactionRoom?: string;
   compaction?: (phase: CompactionPhase, context: { room: string; sender: string }) => Promise<void>;
@@ -381,30 +381,41 @@ export class Bridge {
     o.state.postponeQuotaCheck(o.botId);
     this.quotaCheck = { controller, key: roomKey, sender };
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(o.timeoutMs)]);
-    let submitted = false, refused = false;
+    let submitted = false;
+    let outcome: 'exhausted' | { reason: string } | undefined;
     try {
       await o.run(o.kind, 'Riftjack service notice: agent work was paused because the provider quota was exhausted. This message checks whether quota is available again. Reply only with OK. Do not use tools or resume work during this check.',
         key, signal, sender, [], undefined, undefined, { quotaCheck: true, submittingInput: () => { submitted = true; } });
-      if (submitted && !signal.aborted && o.isAuthorized(sender)) o.state.clearQuota(o.botId);
+      signal.throwIfAborted();
+      if (!submitted) throw new PublicError('The backend did not submit the quota check.');
+      if (o.isAuthorized(sender)) o.state.clearQuota(o.botId);
     } catch (error) {
-      if (error instanceof UsageLimitError && !signal.aborted) {
-        refused = true;
+      if (controller.signal.aborted) return;
+      if (!signal.aborted && error instanceof UsageLimitError) {
+        outcome = 'exhausted';
         o.state.postponeQuotaCheck(o.botId, error.retryAt);
-      } else if (!controller.signal.aborted) withoutOwnerDiagnostics(() => o.report(error));
+      } else {
+        // Scheduled probes may have no waiting human. Keep the owner diagnostic
+        // enabled even then, and never put raw exceptions into room replies.
+        o.report(error, 'quota.check');
+        outcome = { reason: signal.aborted ? 'The check timed out.' : compactErrorMessage(error) };
+      }
     } finally { this.quotaCheck = undefined; }
-    if (!controller.signal.aborted && o.state.quotaExhausted(o.botId)) await this.notifyQuotaWaiters(refused);
+    if (outcome && o.state.quotaExhausted(o.botId)) await this.notifyQuotaWaiters(outcome);
   }
 
-  private async notifyQuotaWaiters(refused: boolean) {
+  private async notifyQuotaWaiters(outcome: 'exhausted' | { reason: string }) {
     const o = this.options;
-    const status = refused ? 'The provider quota is still exhausted.' : 'Riftjack could not verify that quota is available.';
     for (const { room, event } of o.state.finishRequestedChecks(o.botId)) {
       try {
         if (!event.sender || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender) ||
             this.stopped || o.isStopping?.() || !o.state.quotaExhausted(o.botId) ||
             !o.state.recoverable(o.botId).some(m => m.quota && m.event.event_id === event.event_id)) continue;
         const nextCheck = o.state.nextQuotaCheckAt(o.botId);
-        const schedule = nextCheck !== undefined && event.sender === o.owner && !o.shared?.(room)
+        const privateOwner = event.sender === o.owner && !o.shared?.(room);
+        const status = outcome === 'exhausted' ? 'The provider quota is still exhausted.'
+          : 'The quota check failed.' + (privateOwner ? ' ' + outcome.reason : '');
+        const schedule = nextCheck !== undefined && privateOwner
           ? ' Next scheduled check: ' + formatQuotaTime(nextCheck) + '.' : '';
         await this.reply(room, event, status + ' Your message is queued. Riftjack will retry automatically.' + schedule + ' You do not need to resend it.');
       } catch (error) { o.report(error); }
@@ -710,7 +721,7 @@ export class Bridge {
       const queued = (current?.key === key ? `\nQueued follow-ups: ${current.followups.length}. Pending updates: ${current.buffered}.` : '')
         + (waiting ? `\nMessages queued for this conversation: ${waiting}.` : '');
       await this.reply(room, event, o.status(backendKey) + `\n\n**Task:** ${task}${queued}${pendingStatus}`
-        + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.state.quotaExhausted(o.botId) ? '\nProvider quota exhausted. A service check will run before queued events resume.' : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
+        + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.state.quotaExhausted(o.botId) ? '\nQueue paused until a provider quota check succeeds.' : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
       return;
     }
     // Reads the account's limits without a model request, so it is allowed while a task runs.
@@ -1217,7 +1228,7 @@ export class Bridge {
       if (quotaFailure && !controller.signal.aborted && o.isAuthorized(current.sender)) {
         const newlyExhausted = !o.state.quotaExhausted(o.botId);
         o.state.holdForQuota(o.botId, quotaFailure.scope, current.inputIds, quotaFailure.origin, quotaFailure.retryAt);
-        if (newlyExhausted) await this.notifyQuotaWaiters(true);
+        if (newlyExhausted) await this.notifyQuotaWaiters('exhausted');
       }
       if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
         const followups = current.followups.map(f => f.event.event_id!);

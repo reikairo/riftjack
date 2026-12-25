@@ -391,7 +391,7 @@ async function main() {
     client.diagnosticBot = account.userId;
     client.syncSucceeded = () => diagnosticDelivery.syncSucceeded(account.userId);
     client.diagnosticReport = reportDiagnostic;
-    const report = (error: unknown) => diagnostics(error, 'bot.operation', account.userId);
+    const report = (error: unknown, operation = 'bot.operation') => diagnostics(error, operation, account.userId);
     const media = new MatrixMedia(client, { workspace: botConfig.workspace, homeserver: config.homeserver,
       accessToken: account.accessToken, maxBytes: config.maxMediaBytes, scope: account.userId,
       uploadTimeoutMs: config.mediaUploadTimeoutMs,

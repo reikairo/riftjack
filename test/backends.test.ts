@@ -8,7 +8,7 @@ import { join, delimiter } from 'node:path';
 import { createBackend } from '../src/backends.js';
 import { loadConfig } from '../src/config.js';
 import { State } from '../src/state.js';
-import type { BackendReply } from '../src/media.js';
+import { outboxDirectory, type BackendReply } from '../src/media.js';
 import { Bridge, type MatrixEvent } from '../src/bridge.js';
 import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
@@ -47,10 +47,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'initialize') return respond(id, {});
   if (method === 'initialized') return;
   if (method === 'config/read') {
-    const overrides = process.argv.slice(2).filter(arg => arg.startsWith('features.network_proxy='));
-    const proxy = JSON.parse(overrides[0].split('=').slice(1).join('=').replace(/=/g, ':'));
+    const setting = key => process.argv.slice(2).find(arg => arg.startsWith(key + '=')).slice(key.length + 1);
+    const proxy = JSON.parse(setting('features.network_proxy').replace(/=/g, ':'));
     if (fs.existsSync(path.join(__dirname, 'wide-network'))) proxy.domains['*'] = 'allow';
-    return respond(id, {config: {sandbox_mode:'workspace-write', sandbox_workspace_write:{network_access:true}, features:{network_proxy:proxy}}});
+    return respond(id, {config: {sandbox_mode:JSON.parse(setting('sandbox_mode')),
+      sandbox_workspace_write:{network_access:JSON.parse(setting('sandbox_workspace_write.network_access'))}, features:{network_proxy:proxy}}});
   }
   if (method === 'account/read') return respond(id, { account: { type: ${JSON.stringify(accountType)} } });
   if (method === 'model/list') {
@@ -1143,6 +1144,37 @@ test('Codex applies network domains on startup and resume after checking effecti
     assert.deepEqual(thread.params.config['features.network_proxy'].domains, { 'github.com': 'allow' });
   }
 });
+
+for (const mode of ['quota checks', 'attachment repairs'] as const) {
+  test(`Codex ${mode} run without network when CODEX_NETWORK_ALLOW is set`, async t => {
+    const f = setup(t);
+    const session = 'thread_1';
+    f.state.update('network', { codex: session });
+    const backend = createBackend({ ...f.config, sandbox: 'workspace-write', codexNetworkAllow: ['github.com'] }, f.state);
+    const hooks = mode === 'quota checks' ? { quotaCheck: true }
+      : { attachmentRepair: { session, outbox: await outboxDirectory(f.dir, 'network') } };
+    await backend('codex', 'check', 'network', signal(), '@owner:test', [], undefined, undefined, hooks);
+    const calls = f.calls();
+    const args = calls.find(c => c.args).args;
+    assert.ok(args.includes('sandbox_mode="read-only"'));
+    assert.ok(args.includes('sandbox_workspace_write.network_access=false'));
+    assert.ok(args.includes('features.network_proxy=false'));
+    const thread = calls.find(c => c.method === 'thread/resume').params;
+    assert.equal(thread.threadId, session);
+    assert.equal(thread.sandbox, 'read-only');
+    assert.equal(thread.config['sandbox_workspace_write.network_access'], false);
+    assert.equal(thread.config['features.network_proxy'], false);
+    assert.equal(calls.filter(c => c.method === 'turn/start').length, 1);
+
+    // A service turn must not change the next ordinary turn's network policy.
+    await backend('codex', 'continue', 'network', signal(), '@owner:test');
+    const next = f.calls().slice(calls.length);
+    assert.ok(next.some(c => c.method === 'config/read'));
+    const resumed = next.find(c => c.method === 'thread/resume').params;
+    assert.equal(resumed.sandbox, 'workspace-write');
+    assert.deepEqual(resumed.config['features.network_proxy'].domains, { 'github.com': 'allow' });
+  });
+}
 
 test('Codex refuses a broader inherited network policy before starting a thread', async t => {
   const f = setup(t);

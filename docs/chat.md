@@ -287,6 +287,14 @@ running connector sends one short service message to the agent to check quota.
 A new human message is saved first and starts an immediate service check, even
 before the reset time. Messages arriving during a check share that check. The
 service message contains no queued input, and its answer stays out of chat.
+Codex runs this check and attachment corrections in a read-only sandbox
+with network access disabled, even when `CODEX_NETWORK_ALLOW` is set.
+If the check fails, the queue stays paused and Riftjack retries automatically.
+The owner's private queued-message reply includes a short reason. Other
+participants see only that the check failed. With owner diagnostic summaries
+enabled, technical failures also appear under `quota.check`, including when
+a scheduled check runs without a new message.
+
 If the provider still reports exhausted quota, Riftjack replies to each new
 human message that it is queued and will be retried automatically. If the check succeeds,
 the connector resumes delivery, one turn at a time, in the original rooms and

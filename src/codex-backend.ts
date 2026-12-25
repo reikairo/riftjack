@@ -60,7 +60,11 @@ export function createCodexBackend(configuration: Config | (() => Config), state
   const tasks = new Map<string, Active>();
   const run: Backend = async (mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks) => {
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
-    if (hooks?.quotaCheck || hooks?.attachmentRepair) config.sandbox = 'read-only';
+    if (hooks?.quotaCheck || hooks?.attachmentRepair) {
+      // The network allowlist requires workspace-write at both startup and resume.
+      config.sandbox = 'read-only';
+      config.codexNetworkAllow = [];
+    }
     signal.throwIfAborted();
     if (mode !== 'codex') throw new Error('Manager requests must use the manager handler.');
     if (tasks.has(key)) throw new PublicError('A task is already running in this conversation.');
