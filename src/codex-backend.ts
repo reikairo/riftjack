@@ -19,7 +19,7 @@ import type { Config } from './config.js';
 import type { Backend, Steer } from './bridge.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, OwnerDiagnosticError, ProviderNotice, UsageLimitError } from './errors.js';
+import { CodexCyberPolicyError, OwnerDiagnosticError, ProviderNotice, ResponseStreamDisconnected, UsageLimitError } from './errors.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply, type IncomingAttachment } from './media.js';
 import { AppServer, RpcError, type AgentMessage, type CodexInput, type Turn } from './app-server.js';
 import { codexNetworkConfig } from './codex-network.js';
@@ -266,7 +266,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
       await progress;
       signal.throwIfAborted();
       if (completed.status !== 'completed') {
-        // Classify only structured, known codes. Server messages/details may contain sensitive data.
+        // Never echo provider text. Only structured codes can trigger quota or policy handling.
         const details = [completed.error?.message, completed.error?.additionalDetails]
           .filter((value): value is string => typeof value === 'string').join('\n\n');
         if (completed.status === 'interrupted') throw new ProviderNotice('Codex stopped before it finished the response.');
@@ -281,7 +281,6 @@ export function createCodexBackend(configuration: Config | (() => Config), state
             switch (code) {
               case 'httpConnectionFailed':
               case 'responseStreamConnectionFailed': throw new ProviderNotice(`Codex could not connect to the model provider${http}.`);
-              case 'responseStreamDisconnected': throw new ProviderNotice(`Codex lost the connection before the response finished${http}.`);
               case 'responseTooManyFailedAttempts': throw new ProviderNotice(`Codex stopped after repeated failures to receive the response${http}.`);
             }
           }
@@ -304,6 +303,12 @@ export function createCodexBackend(configuration: Config | (() => Config), state
             case 'serverOverloaded': throw new ProviderNotice('Codex is temporarily overloaded. Try again later.');
             case 'modelNotFound': throw new ProviderNotice('The selected Codex model is unavailable. Check the configured model and account access.');
             case 'unauthorized': throw new ProviderNotice('Codex could not authorize this request. Check the Codex login on the host.');
+          }
+          // Some CLI versions return only this exact stream error. It describes
+          // a lost response, not whether any submitted work took effect.
+          if (code === 'responseStreamDisconnected' ||
+              details === 'stream disconnected before completion: stream closed before response.completed') {
+            throw new ResponseStreamDisconnected(`Codex lost the connection before the response finished${http}. Check existing results before retrying.`);
           }
         }
         throw new OwnerDiagnosticError('Codex task failed.', details);

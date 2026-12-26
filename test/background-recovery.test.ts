@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BackgroundTasks, type BackgroundTarget } from '../src/background-tasks.js';
 import { Bridge, sessionKey, type MatrixEvent } from '../src/bridge.js';
-import { CodexCyberPolicyError, UsageLimitError } from '../src/errors.js';
+import { CodexCyberPolicyError, ResponseStreamDisconnected, UsageLimitError } from '../src/errors.js';
 import { State } from '../src/state.js';
 import { RunJournal } from '../src/run-journal.js';
 
@@ -155,6 +155,130 @@ test('coincident notifications wait for one service check, even after restart', 
     assert.equal(delivered.filter(prompt => prompt.includes(text)).length, 1);
   }
   assert.equal(f.replies.length, 1);
+});
+
+for (const kind of ['codex', 'claude'] as const) test(`${kind}: one interruption notice leaves the saved occurrence paused for an explicit retry`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = setup(t, kind), signal = new AbortController().signal;
+  const timer = JSON.parse(f.queue.action({ action: 'remind', label: 'Daily check', message: 'Private reminder text',
+    deliver: 'agent', schedule: { frequency: 'interval', interval_seconds: 1 } }, target, signal));
+  t.mock.timers.tick(1000);
+  await f.queue.pump(f.options);
+  const interrupted = f.saved(), resume = { action: 'resume', id: timer.id };
+  assert.equal(interrupted.state, 'interrupted');
+  assert.deepEqual(JSON.parse(f.queue.action({ action: 'list' }, target, signal))[0].resume, resume);
+  assert.ok(f.queue.overview(target).includes('!tasks resume ' + timer.id));
+  f.succeed();
+  t.mock.timers.tick(29_999);
+  await f.queue.pump(f.options);
+  assert.equal(f.prompts.length, 1);
+  t.mock.timers.tick(1);
+  await f.queue.pump({ ...f.options, deliver: async () => false }); // busy
+  await f.queue.pump(f.options);
+  assert.equal(f.prompts.length, 2);
+  assert.deepEqual(JSON.parse(f.prompts[1].split('\n').at(-1)!).resume, resume);
+  assert.doesNotMatch(f.prompts[1], /Private reminder text/);
+  assert.equal(f.saved().state, 'interrupted');
+  assert.equal(f.saved().delivery.attempts, 1);
+  const restored = new BackgroundTasks(f.file, f.root);
+  t.mock.timers.tick(60_000);
+  await restored.pump(f.options);
+  assert.equal(f.prompts.length, 2);
+  for (const change of [{ room: '!other:test' }, { sender: '@other:test' }, { thread: '$other' },
+    { session: 'new' }, { key: 'different' }]) {
+    assert.throws(() => restored.action(resume, { ...target, ...change }, signal));
+  }
+  assert.throws(() => restored.action({ ...resume, message: 'Changed' }, target, signal));
+  const queued = JSON.parse(restored.action(resume, target, signal));
+  assert.equal(queued.state, 'waiting');
+  assert.deepEqual(queued.schedule, timer.schedule);
+  assert.equal(queued.id, timer.id);
+  assert.equal(f.saved().expires, interrupted.expires);
+  assert.throws(() => restored.action(resume, target, signal));
+  const restarted = new BackgroundTasks(f.file, f.root);
+  await restarted.pump({ ...f.options, deliver: async (...args) => {
+    assert.equal(args[1].event_id, interrupted.delivery.id);
+    return f.options.deliver(...args);
+  } });
+  assert.match(f.prompts[2], /explicit request.*Inspect existing results/);
+  assert.match(f.prompts[2], /Private reminder text/);
+  assert.equal(f.saved().timer.lastRun.state, 'delivered');
+  assert.equal(f.saved().timer.lastRun.due, interrupted.timer.lastRun.due);
+  assert.equal(f.saved().expires, Date.now() + 1000);
+  await restarted.pump(f.options);
+  assert.equal(f.prompts.length, 3);
+  t.mock.timers.tick(1000);
+  await restarted.pump(f.options);
+  assert.equal(f.prompts.length, 4);
+  assert.doesNotMatch(f.prompts[3], /Connector recovery/);
+});
+
+test('a disconnected response leaves a diagnostic and a bounded notice retry during an outage', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = setup(t, 'codex', new ResponseStreamDisconnected('Closed'));
+  const signal = new AbortController().signal;
+  f.queue.action({ action: 'remind', label: 'Check', message: 'Original task', deliver: 'agent', delay_minutes: 1 }, target, signal);
+  t.mock.timers.tick(60_000);
+  await f.queue.pump(f.options);
+  assert.match(f.queue.overview(target), /response stream/);
+  const afterDisconnect = new BackgroundTasks(f.file, f.root);
+  await afterDisconnect.pump(f.options);
+  assert.equal(f.prompts.length, 1);
+  t.mock.timers.tick(30_000);
+  await afterDisconnect.pump(f.options);
+  const restored = new BackgroundTasks(f.file, f.root);
+  t.mock.timers.tick(15 * 60_000 - 1);
+  await restored.pump(f.options);
+  assert.equal(f.prompts.length, 2);
+  t.mock.timers.tick(1);
+  await restored.pump(f.options);
+  t.mock.timers.tick(60 * 60_000);
+  await restored.pump(f.options);
+  assert.equal(f.prompts.length, 3);
+  assert.equal(f.prompts.filter(prompt => prompt.includes('Original task')).length, 1);
+  assert.equal(f.saved().state, 'interrupted');
+  assert.equal(f.saved().delivery.attempts, 1);
+  f.succeed();
+  restored.action({ action: 'resume', id: f.saved().id }, target, signal);
+  await restored.pump(f.options);
+  assert.equal(f.saved().last_error, undefined);
+});
+
+test('the notice can resume its own one-shot reminder without acknowledging it or creating a second timer', async t => {
+  const f = setup(t), signal = new AbortController().signal;
+  const timer = JSON.parse(f.queue.action({ action: 'remind', label: 'Check', message: 'Inspect results',
+    deliver: 'agent', delay_minutes: 1 }, target, signal));
+  await f.queue.pump(f.options, Date.parse(timer.due));
+  const resume = { action: 'resume', id: timer.id };
+  await f.queue.pump({ ...f.options, deliver: async (_to, _event, admit, ready, completed) => {
+    assert.ok(ready()); admit();
+    f.queue.action(resume, target, signal);
+    completed();
+    await f.queue.pump(f.options);
+    return true;
+  } }, Date.parse(timer.due) + 30_000);
+  assert.equal(f.saved().state, 'waiting');
+  assert.equal(f.saved().delivery.attempts, 1);
+  f.succeed();
+  await f.queue.pump(f.options);
+  assert.equal(f.saved().state, 'delivered');
+  assert.throws(() => f.queue.action(resume, target, signal));
+  assert.equal(JSON.parse(f.queue.action({ action: 'history' }, target, signal)).total, 1);
+});
+
+test('cancellation during the interruption notice privacy check wins', async t => {
+  const f = setup(t), signal = new AbortController().signal;
+  const timer = JSON.parse(f.queue.action({ action: 'remind', label: 'Check', message: 'Inspect results',
+    deliver: 'agent', delay_minutes: 1 }, target, signal));
+  await f.queue.pump(f.options, Date.parse(timer.due));
+  await f.queue.pump({ ...f.options, deliver: async (_to, _event, _admit, ready) => {
+    assert.ok(ready());
+    f.queue.action({ action: 'cancel', id: timer.id }, target, signal);
+    assert.equal(ready(), false);
+    return false;
+  } }, Date.parse(timer.due) + 30_000);
+  assert.equal(f.saved().state, 'cancelled');
+  assert.throws(() => f.queue.action({ action: 'resume', id: timer.id }, target, signal));
 });
 
 test('a watch recovers the observed result even if its status file changes', async t => {
@@ -462,6 +586,7 @@ test('a regular reminder retains its interrupted state on a structured policy st
   await f.queue.pump(f.options, f.saved().expires);
   assert.equal(f.saved().state, 'interrupted');
   assert.equal(f.saved().timer.lastRun.state, 'interrupted');
-  await f.queue.pump(f.options, f.saved().expires + 2000);
+  await f.queue.pump(f.options, f.saved().expires + 60_000);
+  assert.throws(() => f.queue.action({ action: 'resume', id: f.saved().id }, target, new AbortController().signal));
   assert.equal(f.prompts.length, 1);
 });

@@ -14,7 +14,7 @@ import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 import { codexModelOptions } from '../src/codex-models.js';
-import { CodexCyberPolicyError, ProviderNotice, PublicTimeoutError, UsageLimitError } from '../src/errors.js';
+import { CodexCyberPolicyError, ProviderNotice, PublicTimeoutError, ResponseStreamDisconnected, UsageLimitError } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 
 function setup(t: { after(fn: () => void): void }, accountType = 'chatgpt') {
@@ -554,6 +554,16 @@ test('Codex reports context and temporary capacity failures directly', async t =
   }
   await assert.rejects(f.backend('codex', '[interrupted]', 'key', signal(), '@owner:test'),
     e => e instanceof ProviderNotice && /stopped/.test(e.message));
+});
+
+test('Codex identifies a closed response stream without replaying submitted input or echoing arbitrary text', async t => {
+  const f = setup(t);
+  const message = 'stream disconnected before completion: stream closed before response.completed';
+  writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({ message }));
+  await assert.rejects(f.backend('codex', '[fail]', 'key', signal(), '@owner:test'), ResponseStreamDisconnected);
+  assert.equal(f.calls().filter(c => c.method === 'turn/start').length, 1);
+  writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({ message: message + ' private detail' }));
+  await assert.rejects(f.backend('codex', '[fail]', 'key', signal(), '@owner:test'), { message: 'Codex task failed.' });
 });
 
 test('Codex reports structured cyber policy failures without exposing diagnostics or retrying', async t => {

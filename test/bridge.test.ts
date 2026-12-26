@@ -1361,6 +1361,24 @@ for (const kind of ['codex', 'claude'] as const) test(`!tasks history (${kind}) 
   assert.equal(received.length, 4);
 });
 
+test('!tasks resume uses the same scoped background action once per human message', async t => {
+  const received: unknown[] = [];
+  const f = fixture(t, 'codex', async () => { throw new Error('Unexpected model turn'); }, true, {
+    background: async (input, { room, event, key }) => {
+      received.push({ input, room, sender: event.sender, key });
+      return '{}';
+    },
+  });
+  const request = event('!tasks resume demo', '$resume');
+  await f.bridge.handle('!dm:test', request);
+  assert.match(f.replies.at(-1)!, /Queued/);
+  await f.bridge.handle('!dm:test', request);
+  await f.bridge.handle('!dm:test', { ...event('!tasks resume demo', '$foreign'), sender: '@stranger:test' });
+  await f.bridge.handle('!dm:test', event('!tasks resume demo extra', '$bad'));
+  assert.deepEqual(received, [{ input: { action: 'resume', id: 'demo' }, room: '!dm:test', sender: request.sender,
+    key: sessionKey('!dm:test', request) }]);
+});
+
 test('!tasks respects room privacy and unsupported bots', async t => {
   let reads = 0;
   const f = fixture(t, 'codex', undefined, false, { tasks: () => { reads++; return 'private'; } });

@@ -135,6 +135,18 @@ test('background MCP exposes interval series and updates one persisted ID', asyn
   assert.equal(JSON.parse((await call({ action: 'list' })).content[0].text).length, 1);
   const invalid = await call({ ...spec, schedule: { ...spec.schedule, interval_minutes: 0 } });
   assert.ok(invalid.isError); assert.match(invalid.content[0].text, /valid schedule/);
+  assert.ok(schema.action.enum.includes('resume'));
+  const resume = { action: 'resume', id: saved.id };
+  assert.ok((await call(resume)).isError);
+  await queue.pump({ valid: () => true, report: () => {}, deliver: async (_target, _event, admit) => {
+    admit(); return false;
+  } }, Date.parse(updated.due));
+  const [interrupted] = JSON.parse((await call({ action: 'list' })).content[0].text);
+  assert.deepEqual(interrupted.resume, resume);
+  const resumed = JSON.parse((await call(interrupted.resume)).content[0].text);
+  assert.equal(resumed.state, 'waiting');
+  assert.deepEqual(resumed.schedule, updated.schedule);
+  assert.ok((await call(resume)).isError);
   await call({ action: 'cancel', id: saved.id });
   assert.deepEqual(JSON.parse((await call({ action: 'list' })).content[0].text), []);
 });

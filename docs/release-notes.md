@@ -4,6 +4,14 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Interrupted agent reminders
+
+Riftjack now alerts the agent separately when a reminder turn fails. Check
+`!tasks` for the retry command and any recorded stream interruption. After
+checking what already ran, use `!tasks resume <id>` or let the agent call
+`background_tasks` with `action=resume` and the same ID. This retries the
+saved occurrence without recreating the schedule or queuing missed slots.
+
 ## Codex quota recovery and attachment repair
 
 With `CODEX_NETWORK_ALLOW` set, Codex can now check quota and correct missing

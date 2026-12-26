@@ -13,7 +13,7 @@ import { attachmentDelivery, attachmentLabel, repairFinalAttachments, type SendA
 import type { Pending, QuotaScope, State } from './state.js';
 import { PublicError } from './accounts.js';
 import { formatQuotaTime } from './usage-table.js';
-import { CodexCyberPolicyError, ProviderNotice, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
+import { CodexCyberPolicyError, ProviderNotice, ResponseStreamDisconnected, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
 import type { RestartMode } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
@@ -32,7 +32,7 @@ import { splitToolConversation, type ToolConversation, type ToolContext } from '
 // timer or reaction feedback), so it is not presented as the human's words.
 export const AGENT_TRIGGER = 'riftjack.trigger', SERVICE = 'riftjack.service', REPLY = 'riftjack.reply', GRANT = 'riftjack.grant',
   NOTICE = 'riftjack.notice';
-export type BackgroundCompletion = (cancelled?: boolean, failure?: 'cyberPolicy' | 'usageLimit') => void;
+export type BackgroundCompletion = (cancelled?: boolean, failure?: 'cyberPolicy' | 'usageLimit' | 'streamDisconnected') => void;
 type BackgroundTurn = {
   ready: () => boolean;
   admitAt: 'reservation' | 'start';
@@ -700,10 +700,24 @@ export class Bridge {
     }
     if (verb === 'help') { await this.reply(room, event, help(o.kind), true); return; }
     if (verb === 'tasks') {
+      const resume = /^!tasks resume (\S+)$/.exec(prompt);
+      if (resume) {
+        if (automatic || feedback || isConnectorInput(event)) return;
+        if (!o.background) { await reply('Reminder recovery is unavailable for this bot.'); return; }
+        try {
+          await o.background({ action: 'resume', id: resume[1] }, { room, event, key: backendKey }, new AbortController().signal);
+        } catch (error) {
+          if (!(error instanceof PublicError)) throw error;
+          await reply(error.message);
+          return;
+        }
+        await reply('Queued the interrupted reminder for retry when idle. Previous actions may already have completed.');
+        return;
+      }
       const match = /^!tasks(?: (history))?(?: ([1-9]\d*))?$/.exec(prompt);
       const page = Number(match?.[2] ?? 1);
       if (!match || !Number.isSafeInteger(page) || page > 10) {
-        await reply('Use !tasks [page] or !tasks history [page] (page 1–10).'); return;
+        await reply('Use !tasks [page], !tasks history [page] (page 1–10), or !tasks resume <id>.'); return;
       }
       await reply(o.tasks ? o.tasks(room, event, backendKey, { history: !!match[1], page }) : '!tasks is not available for this bot.');
       return;
@@ -1106,6 +1120,7 @@ export class Bridge {
               quotaFailure = { scope: { key: backendKey, session }, origin, retryAt: error.retryAt };
               if (next.event === event) background?.completed?.(false, 'usageLimit');
             } else if (next.event === event && error instanceof CodexCyberPolicyError) background?.completed?.(false, 'cyberPolicy');
+            else if (next.event === event && error instanceof ResponseStreamDisconnected) background?.completed?.(false, 'streamDisconnected');
           }
           throw error;
         }

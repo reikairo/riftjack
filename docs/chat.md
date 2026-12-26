@@ -106,8 +106,8 @@ changes. A nonexistent local time is skipped; a repeated local time fires only
 at its first occurrence. After downtime, one overdue reminder is delivered and
 the next occurrence is scheduled in the future. The connector persists that next
 occurrence before admitting delivery, so a failed or interrupted run does not
-lose the next due time. For agent reminders, the interrupted occurrence is
-retained and retried after restart before a new occurrence is admitted. Missed
+lose the next due time. Agent reminders retain the interrupted occurrence
+until recovery or cancellation. Missed
 schedule intervals are not expanded into a backlog. `list` shows the stable schedule ID, next
 due time and last delivery state; `cancel` stops future occurrences. Resetting
 the conversation or revoking access cancels the schedule.
@@ -131,6 +131,29 @@ notifications in this conversation. A process finishing does not hide its notifi
 it stays visible until the agent turn completes successfully, including after a failure
 and connector restart. Cancel with `{"action":"cancel","id":"WATCH_ID"}`; this stops
 monitoring, not the background process. `!status` shows waiting and interrupted counts.
+
+### Resume an interrupted agent reminder
+
+If an ordinary agent reminder fails during a turn, Riftjack waits 30 seconds
+and offers the idle agent a separate notice in the original conversation.
+The notice includes the label, due time and a ready-to-use recovery action.
+If the notice turn also fails, Riftjack tries the notice once more after
+15 minutes. These turns can consume model quota.
+
+Check prior effects first. From the same chat and thread, copy the command
+shown by `!tasks`, for example `!tasks resume REMINDER_ID`. The agent can
+use the `resume` object returned by `background_tasks` with `action=list`:
+
+```json
+{"action":"resume","id":"REMINDER_ID"}
+```
+
+This queues the saved occurrence when the agent is idle, with a warning to
+check existing results. The ID, schedule and count stay intact. A series skips
+elapsed slots after recovery. A repeated request while queued is rejected.
+The command cannot replay a direct room post, a cancelled reminder, a provider
+policy stop, a subscription or a process notification. Quota recovery remains
+automatic.
 
 Use `{"action":"history","state":"delivered","kind":"watch","limit":20,"offset":0}`
 for retained finished registrations. All four parameters are optional: `state` selects
@@ -165,8 +188,10 @@ after the turn and its response delivery complete successfully. An intentional
 `NO_REPLY` is a successful, silent completion, including in private rooms. This
 confirms handling of the notification, not success of the underlying build or task.
 
-If the backend fails, times out or the connector exits mid-turn, the notification
-is retained for the next connector restart. There is no immediate retry loop.
+If the connector exits mid-turn, the saved notification is recovered on restart.
+After a recognized Codex stream disconnect or once the interruption notice
+starts, the agent reminder stays paused across restarts until explicitly resumed
+or cancelled. Other unfinished deliveries retain automatic restart recovery.
 Recovery uses the same occurrence ID and observed watch result, even if the
 status file has since changed. A warning tells the agent to inspect existing
 results before repeating actions or requesting new confirmations. Cancellation,
